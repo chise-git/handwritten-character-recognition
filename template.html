@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tebak Tulisan Tangan</title>
+<meta name="claude:search" content="Aplikasi pengenal tulisan tangan berbasis CNN EMNIST. Gambar satu huruf atau angka dengan jari, atau pilih foto, lalu lihat tebakan model beserta keyakinannya. Tampilan sederhana, cocok untuk HP.">
+<style>
+/* layout: satu kolom sempit: judul, kotak tulis, hasil, tombol */
+:root{--bg:#fff;--ink:#14213d;--muted:#667085;--line:#d5dce6;--accent:#1d5fd1;color-scheme:light}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#111722;--ink:#e8eefb;--muted:#9aa8c2;--line:#303b52;--accent:#7aa7ff;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#111722;--ink:#e8eefb;--muted:#9aa8c2;--line:#303b52;--accent:#7aa7ff;color-scheme:dark}
+*{box-sizing:border-box;margin:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;padding:16px;text-align:center}
+main{max-width:420px;margin:auto;display:grid;gap:12px}
+h1{font-size:1.25rem}
+p{color:var(--muted)}
+#pad{display:block;width:100%;aspect-ratio:1;touch-action:none;cursor:crosshair;border:2px dashed var(--line);border-radius:16px}
+#best{font:700 4.5rem/1.1 ui-monospace,Consolas,monospace;color:var(--accent)}
+.tools{display:flex;gap:8px}
+button,.file{flex:1;min-height:48px;font:600 1rem system-ui,sans-serif;border:2px solid var(--line);border-radius:12px;background:none;color:var(--ink);
+  cursor:pointer;display:grid;place-items:center;position:relative}
+.file input{position:absolute;inset:0;opacity:0;cursor:pointer}
+button:focus-visible,.file:focus-within{outline:3px solid var(--accent);outline-offset:2px}
+</style>
+</head>
+<body>
+<main>
+  <h1>Tebak Tulisan Tangan</h1>
+  <canvas id="pad" width="560" height="560" aria-label="Kotak untuk menulis satu karakter"></canvas>
+  <div aria-live="polite">
+    <div id="best">?</div>
+    <p id="status">Tulis satu huruf atau angka.</p>
+  </div>
+  <div class="tools">
+    <button id="clear" type="button">Hapus</button>
+    <label class="file">Pakai foto<input id="photo" type="file" accept="image/*"></label>
+  </div>
+</main>
+
+<script id="engine">
+/*MODEL*/
+
+function half(h){const s=h&0x8000?-1:1,e=(h>>10)&31,f=h&1023;return e?s*(1+f/1024)*2**(e-15):s*f*2**-24}
+function loadLayers(m){
+  const bin=atob(m.weights),n=bin.length/2,all=new Float32Array(n);
+  for(let i=0;i<n;i++)all[i]=half(bin.charCodeAt(2*i)|bin.charCodeAt(2*i+1)<<8);
+  let at=0;const take=k=>all.subarray(at,at+=k);
+  return m.layers.map(l=>l.type==="pool"?l:{...l,w:take(l.type==="conv"?9*l.in*l.out:l.in*l.out),b:take(l.out)});
+}
+// konvolusi 3x3, padding "same", urutan data tinggi-lebar-kanal
+function conv(x,size,{w,b,in:ci,out:co}){
+  const y=new Float32Array(size*size*co);
+  for(let r=0;r<size;r++)for(let c=0;c<size;c++){
+    const o=(r*size+c)*co;
+    for(let k=0;k<co;k++)y[o+k]=b[k];
+    for(let i=0;i<3;i++){const rr=r+i-1;if(rr<0||rr>=size)continue;
+      for(let j=0;j<3;j++){const cc=c+j-1;if(cc<0||cc>=size)continue;
+        const p=(rr*size+cc)*ci,q=(i*3+j)*ci*co;
+        for(let a=0;a<ci;a++){const v=x[p+a];if(v===0)continue;
+          for(let k=0;k<co;k++)y[o+k]+=v*w[q+a*co+k];}
+      }}
+    for(let k=0;k<co;k++)if(y[o+k]<0)y[o+k]=0;
+  }
+  return y;
+}
+function pool(x,size,ch){
+  const h=size/2,y=new Float32Array(h*h*ch);
+  for(let r=0;r<h;r++)for(let c=0;c<h;c++)for(let k=0;k<ch;k++){
+    const p=(2*r*size+2*c)*ch+k;
+    y[(r*h+c)*ch+k]=Math.max(x[p],x[p+ch],x[p+size*ch],x[p+size*ch+ch]);
+  }
+  return y;
+}
+function dense(x,{w,b,in:ci,out:co},relu){
+  const y=Float32Array.from(b);
+  for(let a=0;a<ci;a++){const v=x[a];if(v===0)continue;for(let k=0;k<co;k++)y[k]+=v*w[a*co+k];}
+  if(relu)for(let k=0;k<co;k++)if(y[k]<0)y[k]=0;
+  return y;
+}
+function predict(layers,x){
+  let size=28,ch=1;
+  for(const l of layers){
+    if(l.type==="conv"){x=conv(x,size,l);ch=l.out}
+    else if(l.type==="pool"){x=pool(x,size,ch);size/=2}
+    else x=dense(x,l,l.relu);
+  }
+  const max=Math.max(...x),e=Array.from(x,v=>Math.exp(v-max)),sum=e.reduce((s,v)=>s+v);
+  return e.map(v=>v/sum);
+}
+
+// resize bikubik yang meniru PIL (dengan antialias dan pembulatan 8-bit)
+function cubic(t){t=Math.abs(t);return t<1?(1.5*t-2.5)*t*t+1:t<2?((-.5*t+2.5)*t-4)*t+2:0}
+function weights(from,to){
+  const scale=from/to,f=Math.max(scale,1),sup=2*f;
+  return Array.from({length:to},(_,i)=>{
+    const c=(i+.5)*scale,lo=Math.max(Math.floor(c-sup+.5),0),hi=Math.min(Math.floor(c+sup+.5),from);
+    const k=[];for(let x=lo;x<hi;x++)k.push(cubic((x-c+.5)/f));
+    const s=k.reduce((a,v)=>a+v,0);
+    return {lo,k:k.map(v=>v/s)};
+  });
+}
+const byte=v=>Math.min(255,Math.max(0,Math.floor(v+.5)));
+function resize(src,n,to){
+  const ws=weights(n,to),mid=new Float32Array(n*to),out=new Float32Array(to*to);
+  for(let r=0;r<n;r++)ws.forEach(({lo,k},c)=>{let s=0;k.forEach((v,i)=>s+=v*src[r*n+lo+i]);mid[r*to+c]=byte(s)});
+  ws.forEach(({lo,k},r)=>{for(let c=0;c<to;c++){let s=0;k.forEach((v,i)=>s+=v*mid[(lo+i)*to+c]);out[r*to+c]=byte(s)}});
+  return out;
+}
+// sama dengan praproses() di predict.py: g = goresan putih di latar hitam
+function preprocess(g,width,height){
+  let x0=width,y0=height,x1=-1,y1=-1;
+  for(let y=0;y<height;y++)for(let x=0;x<width;x++)if(g[y*width+x]){
+    if(x<x0)x0=x;if(x>x1)x1=x;if(y<y0)y0=y;if(y>y1)y1=y;}
+  if(x1<0)return null;
+  const w=x1-x0+1,h=y1-y0+1,side=Math.max(w,h),pad=Math.max(1,Math.floor(side/12)),n=side+2*pad;
+  const box=new Uint8Array(n*n),ox=Math.floor((n-w)/2),oy=Math.floor((n-h)/2);
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++)box[(oy+y)*n+ox+x]=g[(y0+y)*width+x0+x];
+  const a=resize(box,n,28),max=a.reduce((m,v)=>Math.max(m,v),1);
+  return a.map(v=>v/max);
+}
+// foto kertas -> goresan putih di latar hitam (ambang Otsu)
+function fromPhoto(rgba,count){
+  const g=new Uint8Array(count),hist=new Array(256).fill(0);
+  let total=0;
+  for(let i=0;i<count;i++){g[i]=Math.round(.299*rgba[4*i]+.587*rgba[4*i+1]+.114*rgba[4*i+2]);hist[g[i]]++;total+=g[i]}
+  let n0=0,s0=0,best=0,t=127;
+  for(let i=0;i<256;i++){n0+=hist[i];s0+=i*hist[i];const n1=count-n0;if(!n0||!n1)continue;
+    const d=s0/n0-(total-s0)/n1,v=n0*n1*d*d;if(v>best){best=v;t=i}}
+  if(!best)return new Uint8Array(count);
+  let dark=0;for(let i=0;i<=t;i++)dark+=hist[i];
+  const inkDark=dark<count/2;
+  let ink=0,paper=0,ni=0;
+  for(let i=0;i<count;i++){if((g[i]<=t)===inkDark){ink+=g[i];ni++}else paper+=g[i]}
+  ink/=ni;paper/=count-ni;
+  return g.map(v=>(v<=t)===inkDark?byte(255*(paper-v)/(paper-ink)):0);
+}
+</script>
+<script>
+const $=id=>document.getElementById(id),pad=$("pad"),ctx=pad.getContext("2d",{willReadFrequently:true});
+const layers=loadLayers(MODEL);
+let last=null,photoMode=false;
+
+function style(){
+  ctx.lineCap=ctx.lineJoin="round";ctx.lineWidth=36;
+  ctx.strokeStyle=ctx.fillStyle=getComputedStyle(document.documentElement).getPropertyValue("--ink");
+}
+function show(g,w,h){
+  const x=preprocess(g,w,h);
+  if(!x)return reset("Tidak ada tulisan yang terbaca. Coba lagi dengan garis lebih tebal.");
+  const p=predict(layers,x),top=p.map((v,i)=>[v,MODEL.labels[i]]).sort((a,b)=>b[0]-a[0]).slice(0,3);
+  $("best").textContent=top[0][1];
+  const pct=v=>Math.round(v*100)+"%";
+  $("status").textContent=`Yakin ${pct(top[0][0])} · lainnya: ${top.slice(1).map(([v,l])=>l+" "+pct(v)).join(", ")}`;
+}
+function reset(msg){
+  $("best").textContent="?";
+  $("status").textContent=msg||"Tulis satu huruf atau angka.";
+}
+function clearPad(){ctx.clearRect(0,0,pad.width,pad.height);photoMode=false;last=null;reset()}
+const point=e=>{const r=pad.getBoundingClientRect();return[(e.clientX-r.left-pad.clientLeft)*pad.width/pad.clientWidth,(e.clientY-r.top-pad.clientTop)*pad.height/pad.clientHeight]};
+let active=null;
+pad.addEventListener("pointerdown",e=>{
+  if(active!==null)return;
+  if(photoMode)clearPad();
+  active=e.pointerId;pad.setPointerCapture(active);style();last=point(e);
+  ctx.beginPath();ctx.arc(...last,ctx.lineWidth/2,0,7);ctx.fill();
+});
+pad.addEventListener("pointermove",e=>{
+  if(e.pointerId!==active)return;
+  const p=point(e);ctx.beginPath();ctx.moveTo(...last);ctx.lineTo(...p);ctx.stroke();last=p;
+});
+function end(e){
+  if(e.pointerId!==active)return;
+  active=null;
+  const d=ctx.getImageData(0,0,pad.width,pad.height).data;
+  show(Uint8Array.from({length:pad.width*pad.height},(_,i)=>d[4*i+3]),pad.width,pad.height);
+}
+pad.addEventListener("pointerup",end);
+pad.addEventListener("pointercancel",end);
+$("clear").addEventListener("click",clearPad);
+$("photo").addEventListener("change",async e=>{
+  const file=e.target.files[0];e.target.value="";
+  if(!file)return;
+  const img=new Image(),url=URL.createObjectURL(file);
+  img.src=url;
+  try{await img.decode()}catch{return reset("Foto tidak bisa dibuka. Pilih file JPG atau PNG.")}
+  finally{URL.revokeObjectURL(url)}
+  const k=Math.min(1,560/Math.max(img.width,img.height)),w=Math.max(1,Math.round(img.width*k)),h=Math.max(1,Math.round(img.height*k));
+  const c=document.createElement("canvas");c.width=w;c.height=h;
+  const cx=c.getContext("2d");cx.fillStyle="#fff";cx.fillRect(0,0,w,h);cx.drawImage(img,0,0,w,h);
+  ctx.clearRect(0,0,pad.width,pad.height);
+  const s=560/Math.max(w,h);ctx.drawImage(c,(560-w*s)/2,(560-h*s)/2,w*s,h*s);
+  photoMode=true;
+  show(fromPhoto(cx.getImageData(0,0,w,h).data,w*h),w,h);
+});
+</script>
+</body>
+</html>
