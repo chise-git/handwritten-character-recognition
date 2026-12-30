@@ -21,3 +21,5 @@ Model berjalan di browser, jadi gambar tidak dikirim ke server. Mengenali 47 kel
 pip install -r model/requirements.txt "numpy<2.4"
 python build.py model
 ```
+# testing web
+https://handwritten-character-recognition-23456789.streamlit.app/
